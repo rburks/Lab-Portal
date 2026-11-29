@@ -197,6 +197,14 @@ After class, open the session on the **Sessions** page and use the **Class recor
 
 Students see a **Watch the class recording** button at the top of the session, with the passcode and a Copy button, plus a "🎥 Recording" tag on the course page. The database only shows a recording to students the session is unlocked for (whole class or early access). If the Zoom link expires or you re-share it, remove the old one and post the new link.
 
+## Lab files and handouts
+
+Run `supabase-run-once/schema-nov29-attachments.sql` once before deploying this version.
+
+On the **Sessions** page, open a session and go to the **Materials** card. Set **Type** to Lab file, Handout, or Other file, then click **Choose files and upload**. Any file type works (datasets, templates, PDFs, slides, zips), up to 50 MB each, and you can pick several at once. With one file, the Title box names it; with several, each keeps its file name. Use the ↑ ↓ arrows to set the order students see.
+
+Students get a 📎 button for each file at the top of the session and a **Lab files and handouts** list under Resources, once the session is unlocked for them. Files download under their original name. A Word file that is an Instructor Guide is blocked in every slot, same as the student guide. Files share the free plan's 1 GB storage with guides, screenshots, and portfolio images, so remove old files you no longer need.
+
 ## Dashboard: class progress
 
 The Dashboard's lower half has two parts.
