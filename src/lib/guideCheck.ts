@@ -94,3 +94,21 @@ export async function checkStudentGuide(file: File, session: { id: string; week:
   }
   return { ok: true, message: `Checked: no instructor content found.`, warn: `This file has no build label, so the portal checked its text instead. Newer guides from the build carry a label.` };
 }
+
+// Lab files, handouts and other attachments: any file type is allowed, but a Word file that is an
+// Instructor Guide (by the build's label or by its text) is always blocked, same as the student guide slot.
+export async function checkAttachment(file: File): Promise<GuideCheck> {
+  if (!/\.docx$/i.test(file.name)) return { ok: true, message: `Uploaded ${file.name}.` };
+  let zip: Map<string, () => Promise<string>>;
+  try { zip = await readZip(file); } catch { return { ok: true, message: `Uploaded ${file.name}.` }; }
+  const core = zip.get("docProps/core.xml") ? await zip.get("docProps/core.xml")!() : "";
+  const subject = tag(core, "dc:subject").toLowerCase();
+  const keywords = tag(core, "cp:keywords").toLowerCase();
+  if (subject === "instructor-guide" || keywords.includes("instructor-guide")) {
+    return { ok: false, message: `Blocked: ${file.name} is an Instructor Guide. Instructor guides can't be posted to students.` };
+  }
+  const body = zip.get("word/document.xml") ? docText(await zip.get("word/document.xml")!()) : "";
+  const hit = INSTRUCTOR_PHRASES.find(ph => body.toLowerCase().includes(ph.toLowerCase()));
+  if (hit) return { ok: false, message: `Blocked: ${file.name} contains instructor-only content ("${hit}"). Instructor guides can't be posted to students.` };
+  return { ok: true, message: `Uploaded ${file.name}. Checked: no instructor content found.` };
+}
