@@ -2,14 +2,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SESSIONS, WEEKS, diffContent, pickContent, validateContent, type SessionContent } from "../content/course";
 import { useAuth } from "../auth";
-import { store, type Attendance, type ContentRow, type Material, type Profile, type Recording, type Release } from "../lib/store";
+import { store, isAttachment, MAX_MATERIAL_BYTES, type Attendance, type ContentRow, type Material, type Profile, type Recording, type Release } from "../lib/store";
 import { buildSchedule, fmtLong, iso } from "../lib/schedule";
 import { download, fmtDate, initials, toCSV } from "../lib/logic";
-import { checkStudentGuide } from "../lib/guideCheck";
+import { checkAttachment, checkStudentGuide } from "../lib/guideCheck";
 
 function describe(e: unknown): string {
   const m = (e as { message?: string; code?: string; details?: string })?.message || String(e);
   if (/relation .* does not exist|Could not find the table|schema cache/i.test(m)) return `${m}. The database tables for this feature haven't been created yet: run the "Added October 6 (content in DB, materials, verification, attendance)" section of supabase/schema.sql in the Supabase SQL editor.`;
+  if (/session_materials_kind_check|violates check constraint/i.test(m)) return `${m}. The database doesn't accept lab files and handouts yet: run supabase-run-once/schema-nov29-attachments.sql in the Supabase SQL editor.`;
+  if (/column .*position|position.* does not exist/i.test(m)) return `${m}. Run supabase-run-once/schema-nov29-attachments.sql in the Supabase SQL editor to turn on file ordering.`;
+  if (/exceeded the maximum allowed size|Payload too large|413/i.test(m)) return `${m}. The file is over the storage size limit (50 MB per file on the Supabase free plan).`;
   if (/Bucket not found/i.test(m)) return `${m}. The "materials" storage bucket doesn't exist yet: run the same October 6 SQL section, which creates it.`;
   if (/row-level security|permission denied|not authorized/i.test(m)) return `${m}. Your account isn't being treated as an instructor by the database. Check that your row in the profiles table has role = instructor.`;
   return m;
@@ -178,23 +181,61 @@ function Recordings({ sel, date, toast }: { sel: string; date?: string; toast: (
   );
 }
 
+const KIND_LABEL: Record<Material["kind"], string> = { student_guide: "student guide", slides: "slides", lab_deck: "lab deck", other: "link", lab_file: "lab file", handout: "handout", file: "file" };
+const mb = (n: number) => n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
+
 function Materials({ sel, mats, onDone, toast }: { sel: string; mats: Material[]; onDone: () => Promise<void>; toast: (m: string) => void }) {
-  const [kind, setKind] = useState<Material["kind"]>("student_guide"); const [title, setTitle] = useState(""); const [url, setUrl] = useState(""); const [busy, setBusy] = useState(false); const [mErr, setMErr] = useState(""); const [mNote, setMNote] = useState(""); const fileRef = useRef<HTMLInputElement>(null);
+  const [kind, setKind] = useState<Material["kind"]>("student_guide"); const [title, setTitle] = useState(""); const [url, setUrl] = useState(""); const [busy, setBusy] = useState(false); const [mErr, setMErr] = useState(""); const [mNote, setMNote] = useState(""); const fileRef = useRef<HTMLInputElement>(null); const attRef = useRef<HTMLInputElement>(null);
   const s = SESSIONS.find(x => x.id === sel)!;
+  const attach = isAttachment(kind);
   useEffect(() => { setTitle(kind === "student_guide" ? `Week ${s.week} Day ${s.day} Student Guide` : kind === "slides" ? "Slides (Gamma)" : kind === "lab_deck" ? "Lab deck (Gamma)" : ""); }, [kind, s]);
+  useEffect(() => { setMErr(""); setMNote(""); }, [sel]);
+  // Any file type, several at once. Each file is size-checked and Word files are checked for instructor content.
+  const uploadAttachments = async (files: FileList | null) => {
+    if (!files?.length) return; setBusy(true); setMErr(""); setMNote("");
+    const done: string[] = [], blocked: string[] = [];
+    const list = Array.from(files);
+    try {
+      for (const f of list) {
+        if (f.size > MAX_MATERIAL_BYTES) { blocked.push(`${f.name} is ${mb(f.size)}; the limit is 50 MB per file.`); continue; }
+        const chk = await checkAttachment(f);
+        if (!chk.ok) { blocked.push(chk.message); continue; }
+        const t = list.length === 1 && title.trim() ? title.trim() : f.name.replace(/\.[^.]+$/, "");
+        await store.addMaterial({ session_id: sel, kind, title: t, file: f });
+        done.push(f.name);
+      }
+    } catch (err) { blocked.push(describe(err)); }
+    finally { setBusy(false); if (attRef.current) attRef.current.value = ""; }
+    if (done.length) { await onDone(); setTitle(""); toast(done.length === 1 ? "Uploaded" : `Uploaded ${done.length} files`); setMNote(`Uploaded: ${done.join(", ")}`); }
+    if (blocked.length) setMErr(blocked.join(" "));
+  };
+  const files = mats.filter(m => isAttachment(m.kind));
+  const move = async (id: number, dir: -1 | 1) => { const ids = files.map(m => m.id); const i = ids.indexOf(id), j = i + dir; if (j < 0 || j >= ids.length) return; [ids[i], ids[j]] = [ids[j], ids[i]]; try { await store.reorderMaterials(ids); await onDone(); } catch (err) { setMErr(describe(err)); } };
   return (
     <div className="card stack">
       <h3>Materials</h3>
-      <p className="small muted">Upload the student guide (Word .docx) and add the Gamma links. Students see these at the top of the session and under Resources. Every guide is checked before it's saved: an Instructor Guide, or a guide for a different session, is blocked.</p>
+      <p className="small muted">Upload the student guide (Word .docx), add the Gamma links, and attach lab files or handouts (any file type, up to 50 MB each). Students see everything once this session is unlocked for them: at the top of the session and under Resources. An Instructor Guide is always blocked, in any slot.</p>
       <div className="row" style={{ alignItems: "flex-end" }}>
-        <label className="stack" style={{ gap: 4, width: "auto" }}><span className="eyebrow">Type</span><select style={{ width: "auto" }} value={kind} onChange={e => setKind(e.target.value as Material["kind"])}><option value="student_guide">Student guide (file)</option><option value="slides">Slides link</option><option value="lab_deck">Lab deck link</option><option value="other">Other</option></select></label>
-        <label className="stack" style={{ gap: 4, flex: 1, minWidth: 180 }}><span className="eyebrow">Title</span><input value={title} onChange={e => setTitle(e.target.value)} /></label>
+        <label className="stack" style={{ gap: 4, width: "auto" }}><span className="eyebrow">Type</span><select style={{ width: "auto" }} value={kind} onChange={e => setKind(e.target.value as Material["kind"])}>
+          <optgroup label="Files"><option value="student_guide">Student guide (Word)</option><option value="lab_file">Lab file (any type)</option><option value="handout">Handout (any type)</option><option value="file">Other file (any type)</option></optgroup>
+          <optgroup label="Links"><option value="slides">Slides link</option><option value="lab_deck">Lab deck link</option><option value="other">Other link</option></optgroup>
+        </select></label>
+        <label className="stack" style={{ gap: 4, flex: 1, minWidth: 180 }}><span className="eyebrow">{attach ? "Title (optional, uses the file name)" : "Title"}</span><input value={title} onChange={e => setTitle(e.target.value)} placeholder={attach ? "e.g. Customer reviews dataset" : undefined} /></label>
         {kind === "student_guide" ? <><button className="btn" disabled={busy || !title.trim()} onClick={() => fileRef.current?.click()}>{busy ? "Uploading…" : "Choose file and upload"}</button><input ref={fileRef} type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden onChange={async e => { const f = e.target.files?.[0]; if (!f) return; setBusy(true); setMNote(""); try { const chk = await checkStudentGuide(f, s); if (!chk.ok) { setMErr(chk.message); return; } await store.addMaterial({ session_id: sel, kind, title: title.trim(), file: f }); await onDone(); toast("Uploaded"); setMErr(""); setMNote(chk.warn ? `${chk.message} ${chk.warn}` : chk.message); } catch (err) { setMErr(describe(err)); } finally { setBusy(false); e.target.value = ""; } }} /></>
+          : attach ? <><button className="btn" disabled={busy} onClick={() => attRef.current?.click()}>{busy ? "Uploading…" : "Choose files and upload"}</button><input ref={attRef} type="file" multiple hidden onChange={e => uploadAttachments(e.target.files)} /></>
           : <><label className="stack" style={{ gap: 4, flex: 2, minWidth: 220 }}><span className="eyebrow">URL</span><input type="url" placeholder="https://gamma.app/docs/…" value={url} onChange={e => setUrl(e.target.value)} /></label><button className="btn" disabled={!url.trim() || !title.trim()} onClick={async () => { try { await store.addMaterial({ session_id: sel, kind, title: title.trim(), url: url.trim() }); setUrl(""); await onDone(); toast("Added"); setMErr(""); } catch (err) { setMErr(describe(err)); } }}>Add link</button></>}
       </div>
-      {mErr && <div className="tip-box small"><b>Upload failed:</b> {mErr}</div>}
-      {mNote && !mErr && <div className="small muted">✓ {mNote}</div>}
-      <div className="stack" style={{ gap: 6 }}>{mats.map(m => <div key={m.id} className="row between" style={{ padding: "6px 0", borderBottom: "1px solid var(--line)" }}><span className="small"><span className="pill" style={{ marginRight: 8 }}>{m.kind.replace("_", " ")}</span>{m.url ? <a href={m.url} target="_blank" rel="noreferrer">{m.title}</a> : m.title}</span><button className="btn ghost xs" onClick={async () => { await store.deleteMaterial(m.id); await onDone(); }}>Remove</button></div>)}{!mats.length && <div className="small muted">Nothing attached yet.</div>}</div>
+      {attach && <div className="small muted">Tip: pick several files at once. With one file, the title box names it; with several, each keeps its file name.</div>}
+      {mErr && <div className="tip-box small"><b>Not uploaded:</b> {mErr}</div>}
+      {mNote && <div className="small muted">✓ {mNote}</div>}
+      <div className="stack" style={{ gap: 6 }}>{mats.filter(m => !isAttachment(m.kind)).concat(files).map(m => { const fi = files.findIndex(x => x.id === m.id); return (
+        <div key={m.id} className="row between" style={{ padding: "6px 0", borderBottom: "1px solid var(--line)" }}>
+          <span className="small"><span className="pill" style={{ marginRight: 8 }}>{KIND_LABEL[m.kind]}</span>{m.url ? <a href={m.url} target="_blank" rel="noreferrer">{m.title}</a> : m.title}</span>
+          <span className="row" style={{ gap: 4 }}>
+            {fi >= 0 && files.length > 1 && <><button className="btn ghost xs" title="Move up" disabled={fi === 0} onClick={() => move(m.id, -1)}>↑</button><button className="btn ghost xs" title="Move down" disabled={fi === files.length - 1} onClick={() => move(m.id, 1)}>↓</button></>}
+            <button className="btn ghost xs" onClick={async () => { await store.deleteMaterial(m.id); await onDone(); }}>Remove</button>
+          </span>
+        </div>); })}{!mats.length && <div className="small muted">Nothing attached yet.</div>}</div>
     </div>
   );
 }
