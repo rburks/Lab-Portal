@@ -421,3 +421,9 @@ drop policy if exists "log instructor read" on public.notify_log;
 create policy "prefs own" on public.notify_prefs for all to authenticated using (student_id = auth.uid()) with check (student_id = auth.uid());
 create policy "prefs instructor read" on public.notify_prefs for select to authenticated using (public.is_instructor());
 create policy "log instructor read" on public.notify_log for select to authenticated using (public.is_instructor());
+
+-- ===================== Added November 29 (lab files, handouts, any-file attachments)
+alter table public.session_materials drop constraint if exists session_materials_kind_check;
+alter table public.session_materials add constraint session_materials_kind_check
+  check (kind in ('student_guide','slides','lab_deck','other','lab_file','handout','file'));
+alter table public.session_materials add column if not exists position int;
