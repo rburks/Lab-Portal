@@ -3,7 +3,7 @@ import { Link, Navigate, useParams } from "react-router-dom";
 import { byId, type Session } from "../content/course";
 import { useAuth } from "../auth";
 import { useStudentData } from "./useStudentData";
-import { store, type Grade, type Material, type Progress, type Recording, type Submission } from "../lib/store";
+import { store, isAttachment, attachmentName, type Grade, type Material, type Progress, type Recording, type Submission } from "../lib/store";
 import { useEffect } from "react";
 import { compressImage, isResubmitted, isUnlocked } from "../lib/logic";
 import Sandbox from "../components/Sandbox";
@@ -48,7 +48,8 @@ export default function SessionPage() {
       {recs.length > 0 && <RecordingBar recs={recs} toast={toast} />}
       {(s.tools?.length || mats.length > 0) && <div className="row" style={{ gap: 8 }}>
         {mats.filter(m => m.kind === "student_guide").map(m => <a key={m.id} className="btn sm" href={m.url || "#"} target="_blank" rel="noreferrer">📄 Download student guide</a>)}
-        {mats.filter(m => m.kind !== "student_guide").map(m => <a key={m.id} className="btn ghost sm" href={m.url || "#"} target="_blank" rel="noreferrer">{m.title} ↗</a>)}
+        {mats.filter(m => m.kind !== "student_guide" && !isAttachment(m.kind)).map(m => <a key={m.id} className="btn ghost sm" href={m.url || "#"} target="_blank" rel="noreferrer">{m.title} ↗</a>)}
+        {mats.filter(m => isAttachment(m.kind)).map(m => <a key={m.id} className="btn ghost sm" href={m.url || "#"} target="_blank" rel="noreferrer" title={m.file_path ? attachmentName(m.file_path) : undefined}>📎 {m.title}</a>)}
         {s.tools?.map(t => <a key={t.name} className="pill acc" href={t.url} target="_blank" rel="noreferrer" style={{ textDecoration: "none" }} title={t.use}>{t.name} ↗</a>)}
       </div>}
       <div className="card pad-lg">
@@ -178,7 +179,9 @@ function Resources({ s, mats, recs, toast }: { s: Session; mats: Material[]; rec
     <div className="reading stack" style={{ gap: 18 }}>
       {recs.length > 0 && <div><span className="eyebrow">Class recording</span><div style={{ marginTop: 8 }}><RecordingBar recs={recs} toast={toast} /></div></div>}
       <div><span className="eyebrow">Materials</span>
-        <div className="stack" style={{ gap: 8, marginTop: 8 }}>{mats.map(m => <a key={m.id} className="sub" href={m.url || "#"} target="_blank" rel="noreferrer" style={{ textDecoration: "none", color: "inherit" }}><div><b>{m.title}</b><div className="small muted">{m.kind === "student_guide" ? "Download and keep. Everything from today in one document." : m.kind === "slides" ? "Today's slides" : m.kind === "lab_deck" ? "The lab deck" : "Resource"}</div></div><span className="pill acc">{m.file_path ? "Download" : "Open"}</span></a>)}{!mats.length && <div className="small muted">Materials for this session will appear here before class.</div>}</div></div>
+        <div className="stack" style={{ gap: 8, marginTop: 8 }}>{mats.filter(m => !isAttachment(m.kind)).map(m => <a key={m.id} className="sub" href={m.url || "#"} target="_blank" rel="noreferrer" style={{ textDecoration: "none", color: "inherit" }}><div><b>{m.title}</b><div className="small muted">{m.kind === "student_guide" ? "Download and keep. Everything from today in one document." : m.kind === "slides" ? "Today's slides" : m.kind === "lab_deck" ? "The lab deck" : "Resource"}</div></div><span className="pill acc">{m.file_path ? "Download" : "Open"}</span></a>)}{!mats.some(m => !isAttachment(m.kind)) && <div className="small muted">Materials for this session will appear here before class.</div>}</div></div>
+      {mats.some(m => isAttachment(m.kind)) && <div><span className="eyebrow">Lab files and handouts</span>
+        <div className="stack" style={{ gap: 8, marginTop: 8 }}>{mats.filter(m => isAttachment(m.kind)).map(m => { const name = m.file_path ? attachmentName(m.file_path) : ""; const ext = name.includes(".") ? name.split(".").pop()!.toUpperCase() : "FILE"; return <a key={m.id} className="sub" href={m.url || "#"} target="_blank" rel="noreferrer" style={{ textDecoration: "none", color: "inherit" }}><div><b>📎 {m.title}</b><div className="small muted">{m.kind === "lab_file" ? "Lab file" : m.kind === "handout" ? "Handout" : "File"} · {ext}{name && name !== m.title ? ` · ${name}` : ""}</div></div><span className="pill acc">Download</span></a>; })}</div></div>}
       <div><span className="eyebrow">Tools used today</span>
         <p className="small muted" style={{ margin: "4px 0 8px" }}>Open each one before the lab starts. All are free with no credit card.</p>
         <div className="stack" style={{ gap: 8 }}>{(s.tools || []).map(t => <div key={t.name} className="term" style={{ gridTemplateColumns: "minmax(120px,160px) minmax(0,1fr)" }}><a href={t.url} target="_blank" rel="noreferrer" style={{ fontFamily: "var(--mono)", fontSize: ".85rem" }}>{t.name} ↗</a><div>{t.use}<div className="exam">Free tier: {t.free}</div></div></div>)}</div></div>

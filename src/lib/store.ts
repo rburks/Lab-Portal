@@ -15,6 +15,16 @@ export function scheduleCard(cur: Flashcard | undefined, got: boolean) {
 // Classmates see first name and last initial only.
 export const shortName = (full: string) => { const p = full.trim().split(/\s+/); return p.length > 1 ? `${p[0]} ${p[p.length - 1][0]}.` : p[0]; };
 export type { Announcement, Attendance, CalendarDay, CapstoneRow, ContentRow, CourseSettings, Flashcard, FlashcardRow, Material, Message, MilestoneRow, MilestoneStatus, MockAttempt, NewPost, NotifyKind, NotifyLog, OHRequest, Portfolio, PortfolioItem, PostType, Recording, ReactionKey, ShowcaseComment, ShowcaseItem, Slot } from "./types-ext";
+
+// ----- session attachments (lab files, handouts, any file) -----
+export const MAX_MATERIAL_BYTES = 50 * 1024 * 1024; // Supabase free plan limit per file
+export const ATTACHMENT_KINDS = ["lab_file", "handout", "file"] as const;
+export const isAttachment = (k: Material["kind"]) => (ATTACHMENT_KINDS as readonly string[]).includes(k);
+// Storage keys stay simple; the original name is kept so students download "Week3_dataset.csv", not "lab_file-1732.csv".
+export const safeFileName = (name: string) => name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^\w.\-]+/g, "_").replace(/_+/g, "_").replace(/_\./g, ".").replace(/^_|_$/g, "").slice(-120) || "file";
+// Files you've ordered come first in that order; anything not ordered yet follows by upload time.
+const byPosition = (ms: Material[]) => [...ms].sort((a, b) => (a.position ?? 1e9) - (b.position ?? 1e9));
+export const attachmentName = (path: string) => (path.split("/").pop() || "file").replace(/^[a-z_]+-\d+-/, "");
 export const REACTIONS: { key: ReactionKey; emoji: string; label: string }[] = [{ key: "like", emoji: "👍", label: "Like" }, { key: "learned", emoji: "💡", label: "Learned something" }, { key: "fire", emoji: "🔥", label: "Impressive" }, { key: "question", emoji: "🤔", label: "Question" }, { key: "clap", emoji: "👏", label: "Applause" }];
 const noReactions = (): Record<ReactionKey, number> => ({ like: 0, learned: 0, fire: 0, question: 0, clap: 0 });
 
@@ -173,10 +183,11 @@ class SupaStore implements Store {
   // ----- content, materials, attendance -----
   async allContent() { const { data } = await this.sb.from("session_content").select("session_id,content,version_note,updated_at,verified_at,verification"); return (data || []) as ContentRow[]; }
   async saveContent(session_id: string, content: SessionContent, version_note: string) { const { data: { user } } = await this.sb.auth.getUser(); const { error } = await this.sb.from("session_content").upsert({ session_id, content, version_note, updated_at: new Date().toISOString(), updated_by: user?.id, verified_at: content.verified ? `${content.verified.date}T12:00:00Z` : null, verified_by: user?.id, verification: content.verified ? { checks: Object.fromEntries(content.verified.checks.map(c => [c, true])), note: content.verified.note } : null }, { onConflict: "session_id" }); if (error) throw error; }
-  async materials() { const { data } = await this.sb.from("session_materials").select("*").order("created_at"); return ((data || []) as Material[]).map(m => ({ ...m, url: m.file_path ? this.sb.storage.from("materials").getPublicUrl(m.file_path).data.publicUrl : m.url })); }
+  // Attachment files (lab files, handouts, any file) download under their original name; the guide keeps its old behavior.
+  async materials() { const { data } = await this.sb.from("session_materials").select("*").order("created_at"); return byPosition((data || []) as Material[]).map(m => ({ ...m, url: m.file_path ? this.sb.storage.from("materials").getPublicUrl(m.file_path, isAttachment(m.kind) ? { download: attachmentName(m.file_path) } : undefined).data.publicUrl : m.url })); }
   async addMaterial(m: { session_id: string; kind: Material["kind"]; title: string; file?: File; url?: string }) {
     let file_path: string | null = null;
-    if (m.file) { const ext = m.file.name.split(".").pop() || "bin"; file_path = `${m.session_id}/${m.kind}-${Date.now()}.${ext}`; const { error } = await this.sb.storage.from("materials").upload(file_path, m.file, { contentType: m.file.type || undefined }); if (error) throw error; }
+    if (m.file) { if (m.file.size > MAX_MATERIAL_BYTES) throw new Error(`${m.file.name} is ${(m.file.size / 1048576).toFixed(1)} MB. The limit is 50 MB per file on the Supabase free plan.`); const ext = m.file.name.split(".").pop() || "bin"; file_path = isAttachment(m.kind) ? `${m.session_id}/${m.kind}-${Date.now()}-${safeFileName(m.file.name)}` : `${m.session_id}/${m.kind}-${Date.now()}.${ext}`; const { error } = await this.sb.storage.from("materials").upload(file_path, m.file, { contentType: m.file.type || undefined }); if (error) throw error; }
     const { error } = await this.sb.from("session_materials").insert({ session_id: m.session_id, kind: m.kind, title: m.title, file_path, url: m.url ?? null }); if (error) throw error;
   }
   async recordings() { const { data, error } = await this.sb.from("session_recordings").select("*").order("created_at"); if (error && !/session_recordings/.test(error.message)) throw error; return (data || []) as Recording[]; }
@@ -185,6 +196,7 @@ class SupaStore implements Store {
     if (error) throw new Error(/session_recordings/.test(error.message) ? "The recordings table doesn't exist yet. Run supabase-run-once/schema-oct14-quiz-recordings.sql in the Supabase SQL editor." : error.message);
   }
   async deleteRecording(id: number) { const { error } = await this.sb.from("session_recordings").delete().eq("id", id); if (error) throw error; }
+  async reorderMaterials(ids: number[]) { for (const [i, id] of ids.entries()) { const { error } = await this.sb.from("session_materials").update({ position: i }).eq("id", id); if (error) throw error; } }
   async deleteMaterial(id: number) { const { data } = await this.sb.from("session_materials").select("file_path").eq("id", id).single(); if (data?.file_path) await this.sb.storage.from("materials").remove([data.file_path]); await this.sb.from("session_materials").delete().eq("id", id); }
   async attendance() { const { data } = await this.sb.from("attendance").select("student_id,session_id,status"); return (data || []) as Attendance[]; }
   async setAttendance(student_id: string, session_id: string, status: Attendance["status"] | null) { if (!status) await this.sb.from("attendance").delete().eq("student_id", student_id).eq("session_id", session_id); else await this.sb.from("attendance").upsert({ student_id, session_id, status, marked_at: new Date().toISOString() }, { onConflict: "student_id,session_id" }); }
@@ -437,8 +449,9 @@ class DemoStore implements Store {
   async setFlashcard(term_key: string, status: "known" | "review" | null) { this.d.flashcards = this.d.flashcards.filter(f => f.term_key !== term_key); if (status) this.d.flashcards.push({ term_key, status }); }
   async allContent() { return this.d.content; }
   async saveContent(session_id: string, content: SessionContent, version_note: string) { this.d.content = this.d.content.filter(c => c.session_id !== session_id); this.d.content.push({ session_id, content, version_note, updated_at: new Date().toISOString(), verified_at: content.verified ? `${content.verified.date}T12:00:00Z` : null, verification: content.verified ? { checks: Object.fromEntries(content.verified.checks.map(c => [c, true])), note: content.verified.note } : null }); }
-  async materials() { return this.d.materials; }
-  async addMaterial(m: { session_id: string; kind: Material["kind"]; title: string; file?: File; url?: string }) { this.d.materials.push({ id: Date.now(), session_id: m.session_id, kind: m.kind, title: m.title, file_path: m.file ? "demo" : null, url: m.file ? URL.createObjectURL(m.file) : (m.url ?? null), created_at: new Date().toISOString() }); }
+  async materials() { return byPosition(this.d.materials); }
+  async addMaterial(m: { session_id: string; kind: Material["kind"]; title: string; file?: File; url?: string }) { if (m.file && m.file.size > MAX_MATERIAL_BYTES) throw new Error(`${m.file.name} is over the 50 MB limit.`); this.d.materials.push({ id: Date.now(), session_id: m.session_id, kind: m.kind, title: m.title, file_path: m.file ? "demo" : null, url: m.file ? URL.createObjectURL(m.file) : (m.url ?? null), created_at: new Date().toISOString() }); }
+  async reorderMaterials(ids: number[]) { this.d.materials.forEach(m => { const i = ids.indexOf(m.id); if (i >= 0) m.position = i; }); }
   async deleteMaterial(id: number) { this.d.materials = this.d.materials.filter(m => m.id !== id); }
   async recordings() { const instr = this.d.profiles.find(p => p.id === this.me)?.role === "instructor"; return this.d.recordings.filter(r => instr || this.d.releases.some(x => x.session_id === r.session_id && (x.student_id === null || x.student_id === this.me))); }
   async addRecording(r: { session_id: string; title: string; url: string; passcode?: string; recorded_on?: string | null }) { this.d.recordings.push({ id: Date.now(), session_id: r.session_id, title: r.title, url: r.url, passcode: r.passcode || null, recorded_on: r.recorded_on || null, created_at: new Date().toISOString() }); }
